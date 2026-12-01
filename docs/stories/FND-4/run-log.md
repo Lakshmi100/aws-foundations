@@ -43,3 +43,10 @@
 2026-11-30T23:57:51Z | design | end | architect Revision 4 (SNS topic), tester plan Revision 5 (TC75-TC92)
 2026-11-30T23:57:54Z | human-gate | start | approval round 3 (SNS): 4 conflicts, owner questions D6/D7/#12/Q20/Q21
 2026-12-01T00:18:59Z | human-gate | end | approval round 3: approved with recommended answers
+2026-12-01T00:37:46Z | tests | end | cc21631: TC75-TC92 automated; selftest 450 PASS; live AC1/AC10 fail as expected (no topic)
+2026-12-01T00:37:46Z | implement | start | SNS topic (design Revision 4)
+2026-12-01T01:14:36Z | implement | end | 1cfb370, 0b3a0ce: SNS topic applied (3 add, 1 change); live FND-4.sh 16 PASS, 3 MANUAL (AC1 pending confirm, AC3, AC13), 0 FAIL
+2026-12-01T01:14:36Z | review | start | round 2 (SNS change)
+2026-12-01T01:23:09Z | review | end | round 2: APPROVED (68b7221), 0 must-fix; subscription confirmed (unauthenticated)
+2026-12-01T01:23:09Z | live-test | start | FND-4.sh after SNS confirm
+2026-12-01T01:34:35Z | live-test | end | FND-4.sh: 17 PASS, 2 MANUAL (AC3, AC13), 0 FAIL; AC1 PASS via SNS
