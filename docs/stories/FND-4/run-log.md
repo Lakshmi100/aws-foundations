@@ -39,3 +39,7 @@
 2026-11-24T23:26:59Z | live-test | start | FND-4.sh after AC8 window fix
 2026-11-24T23:39:31Z | live-test | end | FND-4.sh: 17 PASS, 2 MANUAL (AC3, AC13), 0 FAIL
 2026-11-24T23:39:55Z | deliver | update | pushed 038a114..03b3f3a; PR #6 body updated with FND-4.sh 17 PASS/2 MANUAL and FND-3.sh 15 PASS/4 MANUAL
+2026-11-30T23:53:17Z | design | start | approval round 3: owner adds SNS topic for budget alerts (design-feedback round 2)
+2026-11-30T23:57:51Z | design | end | architect Revision 4 (SNS topic), tester plan Revision 5 (TC75-TC92)
+2026-11-30T23:57:54Z | human-gate | start | approval round 3 (SNS): 4 conflicts, owner questions D6/D7/#12/Q20/Q21
+2026-12-01T00:18:59Z | human-gate | end | approval round 3: approved with recommended answers
