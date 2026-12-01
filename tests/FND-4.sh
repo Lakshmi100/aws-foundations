@@ -14,6 +14,9 @@
 #     It is skipped, and the line fails, if validation is not on today.
 #   - AC2 plans posture=working (never applied); the scratch plan file is
 #     deleted. No test calls stop-logging or delete-trail.
+#   - The budget alert topic (Revision 5) is only read: the script never
+#     publishes, subscribes, unsubscribes, confirms or changes SNS resources.
+#     The test publish (TC83) is an owner step the script prints as MANUAL.
 #
 # Output (stdout): exactly one line per acceptance criterion, AC1..AC14 in
 # order, then REG-TC68..REG-TC72:
@@ -35,6 +38,12 @@
 #   FND4_CLONE_SOURCE    what to clone for the Terraform and repo checks
 #                        (default: this repo, current branch; committed files)
 #   FND4_TMPDIR          parent directory for the scratch directory
+#   FND4_TEST_PUBLISH_AT UTC time of the owner's test publish to the alert
+#                        topic (TC83). Once set, AC1 requires at least one
+#                        delivered notification (TC84).
+#   FND4_AC3_APPLY_TIME  UTC time of the AC3 $0.01 apply (TC85). Once set, AC3
+#                        counts the messages Budgets published to the topic in
+#                        the 24 hours after it.
 #
 # Account IDs are never written here: they come from each profile's
 # sts get-caller-identity.
@@ -84,6 +93,11 @@ BASELINE=${FND4_BASELINE_DIR:-$HOME/.fnd-4-baseline}
 REGION=us-east-1
 OTHER_REGIONS="us-west-2 eu-west-1"
 DEFAULT_BUDGET_NAME=aws-foundations-monthly-cost
+DEFAULT_TOPIC_NAME=aws-foundations-budget-alerts
+BUDGETS_PRINCIPAL=budgets.amazonaws.com
+ANOMALY_PRINCIPAL=costalerts.amazonaws.com
+METRIC_WINDOW=1209600 # TC84: 14 days
+ALERT_WINDOW=86400    # TC85: the alert must be published within 24 hours
 PS_ADMIN_NAME=Administrator
 EXPECTED_PERMISSION_SETS="ABCBankEngineering Administrator OffersPlatformEngineering"
 LEGACY_PREFIX=legacy/offers-platform-account-trail/
@@ -111,6 +125,7 @@ SSO_INSTANCE_ARN=""
 ROLE_ABC_ADMIN="" ROLE_OP_ADMIN=""
 TRAIL_ARN="" TRAIL_BUCKET="" TRAIL_KEY_PREFIX=""
 BUDGET_NAME=""
+TOPIC_ARN="" TOPIC_NAME=""
 
 # AC7 / TC30 event phase state (main shell; read by cleanup and checks).
 TEST_BUCKET="" TEST_BUCKET_CREATED=0 TEST_BUCKET_DELETED=0
@@ -118,9 +133,11 @@ EV_SKIP="" EV_START="" EV_LIST_AT="" EV_DELETE_AT="" EV_HEAD=""
 
 # ---------------------------------------------------------------- helpers
 
-# Masks e-mail addresses and 12-digit numbers in everything printed.
+# Masks SNS subscription IDs, e-mail addresses and 12-digit numbers in
+# everything printed.
 redact() {
   sed -E \
+    -e 's/(arn:aws[a-z-]*:sns:[^:[:space:]]*:[^:[:space:]]*:[^:[:space:]]+):[0-9A-Fa-f-]{36}/\1:<subscription-id>/g' \
     -e 's/([A-Za-z0-9])[A-Za-z0-9._%+-]*@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/\1***@***/g' \
     -e 's/(^|[^0-9])[0-9]{12}([^0-9]|$)/\1<account-id>\2/g' \
     -e 's/(^|[^0-9])[0-9]{12}([^0-9]|$)/\1<account-id>\2/g'
@@ -387,16 +404,177 @@ ac1_notifications_eval() {
     echo "TC02 notifications could not be parsed"
 }
 
-# AC1 TC03: describe-subscribers-for-notification output. ARGS: JSON EMAIL LABEL.
+# AC1 TC03/TC81/TC82: describe-subscribers-for-notification output.
+# ARGS: JSON EMAIL LABEL TOPIC_ARN. Revision 5 gate (Q16, keep both): exactly
+# one SNS subscriber (the alert topic) and exactly one EMAIL subscriber (the
+# engineer), nothing else.
 ac1_subscribers_eval() {
   [ -n "${1:-}" ] || { echo "TC03 subscribers could not be read"; return 0; }
-  printf '%s' "${1:-}" | jqq -r --arg e "${2:-}" --arg l "$3" '
+  printf '%s' "${1:-}" | jqq -r --arg e "${2:-}" --arg l "$3" --arg t "${4:-}" '
     (.Subscribers // []) as $s
-    | if ($s | length) != 1 then "TC03 notification at \($l)%: \($s | length) subscribers, expected 1"
-      else $s[0]
-      | (if .SubscriptionType != "EMAIL" then "TC03 notification at \($l)%: subscriber type \(.SubscriptionType // "?"), expected EMAIL" else empty end),
-        (if $e != "" and ((.Address // "") | ascii_downcase) != ($e | ascii_downcase) then "TC03 notification at \($l)%: subscriber is not the engineer e-mail" else empty end)
-      end' || echo "TC03 subscribers could not be parsed"
+    | [$s[] | select(.SubscriptionType == "SNS")] as $sns
+    | [$s[] | select(.SubscriptionType == "EMAIL")] as $em
+    | (if ($sns | length) == 0 then "TC81 notification at \($l)%: no SNS subscriber (the alert topic)"
+       elif ($sns | length) > 1 then "TC82 notification at \($l)%: \($sns | length) SNS subscribers, expected 1"
+       elif $t != "" and ($sns[0].Address // "") != $t then "TC81 notification at \($l)%: SNS subscriber is not the alert topic"
+       else empty end),
+      (if ($em | length) == 0 then "TC03 notification at \($l)%: no direct EMAIL subscriber (owner decision: keep both)"
+       elif ($em | length) > 1 then "TC03 notification at \($l)%: \($em | length) EMAIL subscribers, expected 1"
+       elif $e != "" and (($em[0].Address // "") | ascii_downcase) != ($e | ascii_downcase) then "TC03 notification at \($l)%: EMAIL subscriber is not the engineer e-mail"
+       else empty end),
+      ($s[] | select(.SubscriptionType != "SNS" and .SubscriptionType != "EMAIL") | "TC03 notification at \($l)%: unexpected subscriber type \(.SubscriptionType // "?")")' ||
+    echo "TC03 subscribers could not be parsed"
+}
+
+# mask_email ADDRESS: first character, then ***@*** (never the address).
+mask_email() {
+  [ -n "${1:-}" ] || { printf '<unknown address>'; return 0; }
+  printf '%s***@***' "$(printf '%s' "$1" | cut -c1)"
+}
+
+# AC1 TC75: the topic ARN. ARGS: TOPIC_ARN MGMT_ID TF_OUTPUT_ARN IN_STATE(yes|no)
+ac1_topic_arn_eval() {
+  local t=$1 m=$2 tf=$3 st=$4 region acct name
+  region=$(printf '%s' "$t" | awk -F: '{ print $4 }')
+  acct=$(arn_account "$t")
+  name=$(printf '%s' "$t" | awk -F: '{ print $6 }')
+  case "$t" in arn:aws:sns:*) ;; *) echo "TC75 the alert topic ARN is not an SNS topic ARN" ;; esac
+  [ "$region" = "$REGION" ] || echo "TC75 the alert topic is in ${region:-an unknown region}, expected $REGION"
+  { [ -n "$m" ] && [ "$acct" = "$m" ]; } || echo "TC75 the alert topic is not in the management account"
+  case "$name" in *.fifo) echo "TC75 the alert topic is FIFO; Budgets cannot publish to FIFO topics" ;; esac
+  [ "$st" = yes ] || echo "TC75 no aws_sns_topic in guardrails Terraform state"
+  { [ -n "$tf" ] && [ "$tf" = "$t" ]; } || echo "TC75 the alert topic is not the one Terraform manages (budget_alerts_topic_arn)"
+  return 0
+}
+
+# AC1 TC75: sns get-topic-attributes output. ARGS: JSON MGMT_ID
+ac1_topic_attrs_eval() {
+  [ -n "${1:-}" ] || { echo "TC75 topic attributes could not be read"; return 0; }
+  printf '%s' "$1" | jqq -r --arg m "${2:-}" '
+    (.Attributes // {}) as $a
+    | (if (($a.FifoTopic // "false") | tostring) == "true" then "TC75 the alert topic is FIFO; Budgets cannot publish to FIFO topics" else empty end),
+      (($a.KmsMasterKeyId // "") as $k
+        | if $k == "" then empty
+          elif ($k | test("alias/aws/sns$")) then "TC75 the alert topic is encrypted with alias/aws/sns, which Budgets cannot use (expected no encryption)"
+          else "TC75 the alert topic is encrypted with a customer-managed key (expected no encryption, Q19)" end),
+      (if $m == "" or (($a.Owner // "") | tostring) != $m then "TC77 the alert topic Owner is not the management account" else empty end)' ||
+    echo "TC75 topic attributes could not be parsed"
+}
+
+# AC1 TC77/TC78 (and TC90): the topic policy. ARGS: POLICY (JSON text) TOPIC_ARN MGMT_ID
+# Every statement is an Allow of one of two kinds: (a) Budgets may SNS:Publish
+# to the topic only, scoped to the management account by aws:SourceAccount
+# and/or aws:SourceArn; (b) the management account (root ARN or account ID).
+# No "*" principal, no other account, user, role or service.
+ac1_topic_policy_eval() {
+  [ -n "${1:-}" ] || { echo "TC77 topic policy could not be read"; return 0; }
+  printf '%s' "$1" | jqq -r --arg t "${2:-}" --arg m "${3:-}" --arg bp "$BUDGETS_PRINCIPAL" --arg ap "$ANOMALY_PRINCIPAL" "$JQ_LIB"'
+    def lc: ascii_downcase;
+    def conds($c; $k): [($c // {}) | to_entries[] | .key as $op | (.value // {}) | to_entries[]
+      | select((.key | lc) == ($k | lc)) | {op: ($op | lc), v: (.value | arr | map(tostring))}];
+    def owner_p: . == $m or . == ("arn:aws:iam::" + $m + ":root");
+    def budget_arn: test("^arn:aws:budgets::" + $m + ":(\\*|budget/.+)$");
+    (if type == "string" then fromjson else . end) as $p
+    | ($p.Statement | arr) as $st
+    | (if ($st | length) == 0 then "TC77 topic policy has no statements" else empty end),
+      (if any($st[]; (.Effect == "Allow") and (((.Principal | if type == "object" then (.Service // null) else null end) | arr) == [$bp])) | not
+       then "TC78 no statement lets \($bp) publish to the alert topic" else empty end),
+      ($st | to_entries[] | .key as $i | .value as $s
+       | ("statement " + (($s.Sid // "") | if . == "" then "#\($i + 1)" else . end)) as $l
+       | ($s.Principal // null) as $P
+       | (if $P == "*" then ["*"] elif ($P | type) == "object" then (($P.AWS // null) | arr | map(tostring)) else [] end) as $aws
+       | (if ($P | type) == "object" then (($P.Service // null) | arr) else [] end) as $svc
+       | (if ($P | type) == "object" then ($P | keys - ["AWS", "Service"]) else [] end) as $other
+       | (($s.Action // null) | arr | map(lc)) as $act
+       | (if $s.Effect != "Allow" then "TC77 topic policy \($l) is not an Allow" else empty end),
+         (if ($s | has("NotPrincipal") or has("NotAction") or has("NotResource")) then "TC78 topic policy \($l) uses NotPrincipal, NotAction or NotResource" else empty end),
+         (if any($aws[]; . == "*") then "TC78 topic policy \($l) allows any principal (*), expected named principals only (Q18)" else empty end),
+         (if ($other | length) > 0 or $P == null then "TC78 topic policy \($l) has a principal that is not the management account or Budgets" else empty end),
+         (if any($svc[]; . == $ap) then "TC90 topic policy \($l) lets \($ap) publish; the anomaly subscription stays on daily e-mail" else empty end),
+         (if any($svc[]; . != $bp and . != $ap) then "TC78 topic policy \($l) lets another service (\([$svc[] | select(. != $bp)] | join(", "))) act on the alert topic" else empty end),
+         (if ($svc | length) > 0 and ($aws | length) > 0 then "TC78 topic policy \($l) mixes service and account principals" else empty end),
+         (if any($aws[]; . != "*" and (owner_p | not)) then
+            (if any($aws[]; test(":user/")) then "TC78 topic policy \($l) names an IAM user principal"
+             else "TC78 topic policy \($l) names a principal other than the management account (another account, role or user)" end)
+          else empty end),
+         (if $svc == [$bp] and ($aws | length) == 0 then
+            (if $act != ["sns:publish"] then "TC78 topic policy \($l): Budgets may \($act | join(", ")), expected SNS:Publish only" else empty end),
+            (if (($s.Resource // null) | arr) != [$t] then "TC78 topic policy \($l): Budgets resource is not the alert topic ARN" else empty end),
+            (conds($s.Condition; "aws:SourceAccount") as $sa
+             | conds($s.Condition; "aws:SourceArn") as $sr
+             | (if ($sa | length) == 0 and ($sr | length) == 0 then "TC78 topic policy \($l): Budgets statement has no aws:SourceAccount or aws:SourceArn condition" else empty end),
+               (if any($sa[]; (.op | test("^string(equals|like)$") | not) or .v != [$m]) then "TC78 topic policy \($l): aws:SourceAccount is not the management account" else empty end),
+               (if any($sr[]; (.op | test("^(arn|string)(equals|like)$") | not) or (.v | length) == 0 or any(.v[]; budget_arn | not)) then "TC78 topic policy \($l): aws:SourceArn is not a budget in the management account" else empty end))
+          else empty end))' ||
+    echo "TC77 topic policy could not be parsed"
+}
+
+# AC1 TC79/TC80: sns list-subscriptions-by-topic output. ARGS: JSON EMAIL MGMT_ID MASKED_EMAIL
+# The address is compared, never printed. A pending subscription to the
+# engineer is MANUAL (TC80); a missing one is FAIL.
+ac1_subscriptions_eval() {
+  [ -n "${1:-}" ] || { echo "TC79 subscriptions on the alert topic could not be read"; return 0; }
+  printf '%s' "$1" | jqq -r --arg e "${2:-}" --arg m "${3:-}" --arg mask "${4:-}" '
+    def mine: .Protocol == "email" and ($e == "" or ((.Endpoint // "") | ascii_downcase) == ($e | ascii_downcase));
+    def pending: (.SubscriptionArn // "") == "PendingConfirmation";
+    (.Subscriptions // []) as $s
+    | if ($s | length) == 0 then
+        "TC80 no subscription on the alert topic (an unconfirmed one expires after 3 days; it may also have been unsubscribed): apply guardrails again to re-create it, then confirm the new e-mail"
+      else
+        ($s[] | select(.Protocol != "email") | "TC79 a \(.Protocol // "?") subscription is on the alert topic; only the e-mail subscription is allowed"),
+        ($s[] | select(.Protocol == "email" and (mine | not))
+          | "TC79 an e-mail subscription to another address (\(if pending then "pending" else "confirmed" end)) is on the alert topic, expected only the engineer e-mail"),
+        (if ($s | length) > 1 then "TC79 \($s | length) subscriptions on the alert topic, expected exactly 1" else empty end),
+        ($s[] | select(mine and .Owner != null and ((.Owner | tostring) != $m)) | "TC79 the e-mail subscription Owner is not the management account"),
+        (if ($s | length) == 1 and ($s[0] | mine) and ($s[0] | pending) then
+           "@MANUAL SNS subscription pending: open the AWS Notifications \"Subscription Confirmation\" e-mail sent to \($mask) (check spam) and confirm it (aws sns confirm-subscription with the token from the link and --authenticate-on-unsubscribe true, or click \"Confirm subscription\"). The link expires after 3 days. If it has expired, re-create the subscription through Terraform and confirm the new e-mail. Then rerun (TC80)"
+         else empty end)
+      end' || echo "TC79 subscriptions on the alert topic could not be parsed"
+}
+
+# The engineer's confirmed subscription ARN, from list-subscriptions-by-topic output. ARGS: JSON EMAIL
+confirmed_sub_from() {
+  printf '%s' "${1:-}" | jqq -r --arg e "${2:-}" '
+    [.Subscriptions[]? | select(.Protocol == "email" and ($e == "" or ((.Endpoint // "") | ascii_downcase) == ($e | ascii_downcase)))
+     | select((.SubscriptionArn // "") | startswith("arn:")) | .SubscriptionArn]
+    | if length == 1 then .[0] else empty end' || true
+}
+
+# confirmed|pending|missing from list-subscriptions-by-topic output. ARGS: JSON EMAIL
+sub_state_from() {
+  printf '%s' "${1:-}" | jqq -r --arg e "${2:-}" '
+    [.Subscriptions[]? | select(.Protocol == "email" and ($e == "" or ((.Endpoint // "") | ascii_downcase) == ($e | ascii_downcase)))] as $s
+    | if any($s[]; (.SubscriptionArn // "") | startswith("arn:")) then "confirmed"
+      elif ($s | length) > 0 then "pending" else "missing" end' || echo unknown
+}
+
+# AC1 TC79: sns get-subscription-attributes output. ARGS: JSON MGMT_ID
+ac1_subattrs_eval() {
+  [ -n "${1:-}" ] || { echo "TC79 subscription attributes could not be read"; return 0; }
+  printf '%s' "$1" | jqq -r --arg m "${2:-}" '
+    (.Attributes // {}) as $a
+    | (if (($a.PendingConfirmation // "") | tostring) != "false" then "TC79 subscription PendingConfirmation is \($a.PendingConfirmation // "missing"), expected false" else empty end),
+      (if $a.Owner != null and (($a.Owner | tostring) != $m) then "TC79 the subscription Owner is not the management account" else empty end)' ||
+    echo "TC79 subscription attributes could not be parsed"
+}
+
+# AC1 TC84: delivery metrics over the window. ARGS: PUBLISHED DELIVERED FAILED TEST_PUBLISH_REPORTED(yes|no)
+ac1_metrics_eval() {
+  if [ -z "${2:-}" ] || [ -z "${3:-}" ]; then
+    echo "TC84 SNS delivery metrics for the alert topic could not be read"
+    return 0
+  fi
+  if num_gt "$3" 0; then
+    echo "TC84 NumberOfNotificationsFailed is $3 over the last 14 days, expected 0"
+  fi
+  if ! num_gt "$2" 0; then
+    if [ "${4:-no}" = yes ]; then
+      echo "TC84 the test publish was reported (FND4_TEST_PUBLISH_AT) but NumberOfNotificationsDelivered is 0"
+    else
+      echo "@MANUAL no notification delivered by the alert topic yet: with the management admin Identity Center session run aws sns publish --topic-arn <topic> --subject \"FND-4 alert path test\" --message \"<UTC time>\", screenshot the e-mail (address masked) with the MessageId for the PR, then rerun with FND4_TEST_PUBLISH_AT=<UTC time> (TC83, TC84)"
+    fi
+  fi
+  return 0
 }
 
 # AC2 TC05/TC06: terraform show -json of the posture=working plan.
@@ -404,7 +582,8 @@ ac2_plan_eval() {
   [ -n "${1:-}" ] || { echo "TC05 plan JSON could not be read"; return 0; }
   printf '%s' "${1:-}" | jqq -r '
     [.resource_changes[]? | select(.change.actions != ["no-op"])] as $c
-    | if ($c | length) != 1 then
+    | ($c[] | select((.type // "") | startswith("aws_sns_")) | "TC91 \(.address) \(.change.actions | join("+")) in the posture=working plan, expected no-op"),
+      if ($c | length) != 1 then
         "TC05 \($c | length) resources change, expected exactly 1 (the budget): \([$c[] | "\(.address) \(.change.actions | join("+"))"] | join(", "))"
       else $c[0] as $r
       | (if $r.type != "aws_budgets_budget" then "TC05 the change is to \($r.address), expected the budget" else empty end),
@@ -426,9 +605,16 @@ ac2_invalid_eval() {
   echo "TC08 posture=$shown was not rejected by variable validation (plan exit $2)"
 }
 
-# AC3 TC10/TC11. ARGS: MTD_USD LIVE_LIMIT POSTURE PLAN_RC.
+# AC3 TC10/TC11 (and the TC83/TC85 owner steps). ARGS: MTD_USD LIVE_LIMIT
+# POSTURE PLAN_RC [SUB_STATE confirmed|pending|missing|unknown]. A pending or
+# missing subscription is reported on AC1 (TC80); AC3's text only names it.
 ac3_eval() {
-  local mtd=$1 live=$2 posture=$3 rc=$4 want
+  local mtd=$1 live=$2 posture=$3 rc=$4 sub=${5:-} want pre=""
+  case "$sub" in
+    confirmed) pre="SNS subscription confirmed; " ;;
+    pending) pre="SNS subscription pending, confirm it first (AC1, TC80); " ;;
+    missing) pre="no SNS subscription on the alert topic (AC1, TC80); " ;;
+  esac
   want=$(posture_limit "$posture")
   if [ -z "$want" ]; then
     echo "TC11 configured posture '$posture' is not lean or working"
@@ -443,10 +629,47 @@ ac3_eval() {
   if [ -z "$mtd" ]; then
     echo "TC10 month-to-date unblended spend could not be read"
   elif ! num_gt "$mtd" 0; then
-    echo "@MANUAL wait until month-to-date spend is above \$0.00, then run the AC3 owner step (TC09, TC10)"
+    echo "@MANUAL ${pre}wait until month-to-date spend is above \$0.00, then run the AC3 owner step (TC09, TC10)"
   else
-    echo "@MANUAL owner step: set budget_limit_override_usd = 0.01, apply, check the budget alert e-mail arrives within 24 hours, set it back to null and apply; plan then shows no changes. Month-to-date unblended spend is \$$(printf '%.2f' "$mtd") (TC09)"
+    echo "@MANUAL ${pre}owner step: send the test publish (TC83), then set budget_limit_override_usd = 0.01, apply, and check the budget alert arrives through SNS (sender AWS Notifications) within 24 hours; rerun with FND4_AC3_APPLY_TIME=<apply time> (TC85; a direct e-mail is recorded in the PR, it does not decide AC3); set it back to null and apply; plan then shows no changes. Month-to-date unblended spend is \$$(printf '%.2f' "$mtd") (TC09)"
   fi
+  return 0
+}
+
+# AC3 TC85: messages Budgets published to the alert topic after the $0.01 apply.
+# ARGS: APPLY_TIME (FND4_AC3_APPLY_TIME as given; empty: not reported) NOW
+# PUBLISHED FAILED [TEST_PUBLISH_EPOCH]. PUBLISHED and FAILED cover
+# [apply, min(now, apply + 24 h)]; the caller reads them with alert_window.
+ac3_alert_eval() {
+  local raw=$1 now=$2 pub=$3 fail=$4 test_at=${5:-} apply need=1 end
+  [ -n "$raw" ] || return 0
+  apply=$(to_epoch "$raw")
+  if [ -z "$apply" ]; then
+    echo "TC85 FND4_AC3_APPLY_TIME is not a UTC time the script can read"
+    return 0
+  fi
+  if [ "$apply" -gt "$now" ]; then
+    echo "TC85 FND4_AC3_APPLY_TIME is in the future"
+    return 0
+  fi
+  if [ -z "$pub" ] || [ -z "$fail" ]; then
+    echo "TC85 SNS metrics since the \$0.01 apply could not be read"
+    return 0
+  fi
+  end=$((apply + ALERT_WINDOW))
+  [ "$now" -ge "$end" ] || end=$now
+  if [ -n "$test_at" ] && [ "$test_at" -ge "$apply" ] && [ "$test_at" -le "$end" ]; then need=2; fi
+  if num_gt "$fail" 0; then
+    echo "TC85 NumberOfNotificationsFailed is $fail since the \$0.01 apply, expected 0"
+  fi
+  if ! num_gt "$need" "$pub"; then
+    echo "@MANUAL Budgets published to the alert topic after the \$0.01 apply ($pub message(s) in the 24 hours, the TC83 test publish counted separately): check the alert e-mail from AWS Notifications arrived within 24 hours and names the budget; screenshot (address masked), apply and arrival times and the metric counts go in the PR; then reset the override (TC85, TC11)"
+  elif [ "$now" -ge $((apply + ALERT_WINDOW)) ]; then
+    echo "TC85 Budgets did not publish to the alert topic within 24 hours of the \$0.01 apply ($pub message(s), $need needed with the TC83 test publish in the window)"
+  else
+    echo "@MANUAL waiting for Budgets to publish to the alert topic: $pub message(s) since the \$0.01 apply $(mmss $(((now - apply) / 60))) (h:mm) ago; rerun within 24 hours of the apply (TC85)"
+  fi
+  return 0
 }
 
 # AC4 TC12: get-anomaly-monitors output.
@@ -953,9 +1176,41 @@ tc61_eval() {
     [ "${n:-1}" = 0 ] || echo "TC61 ${n:-?} resource ARN(s) in guardrails state are outside the management account"
     n=$(printf '%s' "$j" | jqq -r '[.. | objects | select(.type? == "aws_cloudtrail" and .mode? == "managed") | select(.values.is_organization_trail != true)] | length')
     [ "${n:-1}" = 0 ] || echo "TC61 guardrails state holds a trail that is not the organization trail"
+    n=$(printf '%s' "$j" | jqq -r --arg r "$REGION" '[.. | objects | select(.mode? == "managed" and ((.type? // "") | startswith("aws_sns_")))
+      | (.values.arn // .values.topic_arn // "") | select(startswith("arn:") and (split(":")[3] != $r))] | length')
+    [ "${n:-1}" = 0 ] || echo "TC88 ${n:-?} SNS resource(s) in guardrails state outside $REGION"
   fi
   if ls "$dir"/*.tf >/dev/null 2>&1 && grep -qE '^[[:space:]]*alias[[:space:]]*=' "$dir"/*.tf; then
     echo "TC61 guardrails configures a provider alias (member-account provider)"
+  fi
+  return 0
+}
+
+# AC11/AC14 TC88: no FND-4 topic in a member account.
+# ARGS: LABEL TAGGED_TOPICS_JSON (get-resources) TOPICS_JSON (list-topics) TOPIC_NAME
+tc88_member_eval() {
+  local l=$1 n
+  n=$(printf '%s' "${2:-}" | jqq -r '[.ResourceTagMappingList[]?] | length' || true)
+  if [ -z "$n" ]; then
+    echo "TC88 $l: tagged SNS topics could not be read"
+  elif [ "$n" != 0 ]; then
+    echo "TC88 $l: $n SNS topic(s) tagged data-product=aws-foundations"
+  fi
+  n=$(printf '%s' "${3:-}" | jqq -r --arg n "$4" '[.Topics[]?.TopicArn | select(split(":")[5] == $n)] | length' || true)
+  if [ -z "$n" ]; then
+    echo "TC88 $l: SNS topics could not be listed"
+  elif [ "$n" != 0 ]; then
+    echo "TC88 $l: a topic named $4 exists in the member account"
+  fi
+  return 0
+}
+
+# AC10 TC87: the real read call from ABC Bank. ARGS: RC ERR_TEXT
+ac10_topic_read_eval() {
+  if [ "$1" = 0 ]; then
+    echo "TC87 ABC Bank administrator can read the alert topic's attributes"
+  elif ! printf '%s' "$2" | grep -Eq 'AuthorizationError|AccessDenied'; then
+    echo "TC87 get-topic-attributes from ABC Bank failed without AuthorizationError (inconclusive)"
   fi
   return 0
 }
@@ -1024,6 +1279,38 @@ discover() {
   BUDGET_NAME=$(tf_out guardrails budget_name)
   [ -n "$BUDGET_NAME" ] || BUDGET_NAME=$DEFAULT_BUDGET_NAME
   discover_trail
+  discover_topic
+  return 0
+}
+
+# The budget alert topic (TC75): the single SNS subscriber on the budget's
+# notifications (TC81), else the Terraform output, else the topic with the
+# default name in us-east-1. Read-only.
+discover_topic() {
+  local b name n notif addrs
+  TOPIC_ARN="" TOPIC_NAME=""
+  if [ -n "$ACCT_MGMT" ] && b=$(mgmt_budgets); then
+    name=$(org_budget_json "$b" | jqq -r '.BudgetName // empty' || true)
+    if [ -n "$name" ] && n=$(awsp "$P_MGMT" budgets describe-notifications-for-budget --account-id "$ACCT_MGMT" --budget-name "$name" --output json); then
+      : >"$WORK/topic-addrs"
+      while IFS= read -r notif; do
+        [ -n "$notif" ] || continue
+        awsp "$P_MGMT" budgets describe-subscribers-for-notification --account-id "$ACCT_MGMT" --budget-name "$name" \
+          --notification "$notif" --output json | jqq -r '.Subscribers[]? | select(.SubscriptionType == "SNS") | .Address' >>"$WORK/topic-addrs" || true
+      done <<EOF
+$(printf '%s' "$n" | jqq -c '.Notifications[]? | del(.NotificationState)')
+EOF
+      addrs=$(LC_ALL=C sort -u "$WORK/topic-addrs" | sed '/^$/d')
+      [ "$(printf '%s\n' "$addrs" | sed '/^$/d' | wc -l | tr -d ' ')" != 1 ] || TOPIC_ARN=$addrs
+    fi
+  fi
+  [ -n "$TOPIC_ARN" ] || TOPIC_ARN=$(tf_out guardrails budget_alerts_topic_arn)
+  if [ -z "$TOPIC_ARN" ]; then
+    TOPIC_ARN=$(awsp "$P_MGMT" sns list-topics --output json | jqq -r --arg n "$DEFAULT_TOPIC_NAME" \
+      '[.Topics[]?.TopicArn | select(split(":")[5] == $n)] | if length == 1 then .[0] else empty end' || true)
+  fi
+  TOPIC_NAME=$(printf '%s' "$TOPIC_ARN" | awk -F: '{ print $6 }')
+  [ -n "$TOPIC_ARN" ] || log "budget alert topic not found"
   return 0
 }
 
@@ -1211,7 +1498,118 @@ live_limit() {
   org_budget_json "$b" | jqq -r '.BudgetLimit.Amount // empty' || true
 }
 
+# Cached reads of the alert topic (management admin, us-east-1). Each returns
+# 1 when the topic is unknown or the call fails.
+topic_cached() {
+  local f="$WORK/$1"
+  shift
+  [ -n "$TOPIC_ARN" ] || return 1
+  if [ ! -s "$f" ]; then
+    awsp "$P_MGMT" sns "$@" --output json >"$f" || { rm -f "$f"; return 1; }
+  fi
+  cat "$f"
+}
+topic_attrs() { topic_cached topic-attrs.json get-topic-attributes --topic-arn "$TOPIC_ARN"; }
+topic_subs() { topic_cached topic-subs.json list-subscriptions-by-topic --topic-arn "$TOPIC_ARN"; }
+topic_policy() { topic_attrs 2>/dev/null | jqq -r '.Attributes.Policy // empty' || true; }
+confirmed_sub_arn() { confirmed_sub_from "$(topic_subs 2>/dev/null || true)" "$ALERT_EMAIL"; }
+sub_attrs() {
+  local a
+  a=$(confirmed_sub_arn)
+  [ -n "$a" ] || return 1
+  topic_cached sub-attrs.json get-subscription-attributes --subscription-arn "$a"
+}
+alert_sub_state() {
+  local j
+  [ -n "$TOPIC_ARN" ] || { echo missing; return 0; }
+  j=$(topic_subs) || { echo unknown; return 0; }
+  sub_state_from "$j" "$ALERT_EMAIL"
+}
+
+# metric_period START END: the smallest CloudWatch period that keeps the window
+# under 1,440 datapoints.
+metric_period() {
+  local p
+  for p in 60 300 3600; do
+    [ $((($2 - $1) / p)) -ge 1440 ] || { echo $p; return 0; }
+  done
+  echo 86400
+}
+
+# sns_metric METRIC START END [PERIOD]: get-metric-statistics for the alert topic.
+sns_metric() {
+  [ -n "$TOPIC_NAME" ] || return 1
+  awsp "$P_MGMT" cloudwatch get-metric-statistics --namespace AWS/SNS --metric-name "$1" \
+    --dimensions "Name=TopicName,Value=$TOPIC_NAME" --start-time "$(iso_of "$2")" --end-time "$(iso_of "$3")" \
+    --period "${4:-$(metric_period "$2" "$3")}" --statistics Sum --output json
+}
+
+# sns_metric_sum METRIC START END: the sum over the window (0 without
+# datapoints); empty when the call fails.
+sns_metric_sum() {
+  local j
+  j=$(sns_metric "$@") || return 0
+  printf '%s' "$j" | jqq -r '[.Datapoints[]?.Sum // 0] | add // 0' || true
+}
+
+# The window TC84 reads: the last 14 days, reaching back to the reported test publish.
+metric_start() {
+  local now=$1 s t
+  s=$((now - METRIC_WINDOW))
+  t=$(to_epoch "${FND4_TEST_PUBLISH_AT:-}")
+  if [ -n "$t" ] && [ "$t" -lt "$s" ]; then s=$((t - 60)); fi
+  echo "$s"
+}
+
+# AC1 TC75 to TC84: the alert topic, its policy, subscription and delivery metrics.
+check_alert_topic() {
+  local st=no attrs subs sa now start pub del fail reported=no
+  if [ -z "$TOPIC_ARN" ]; then
+    echo "TC75 alert topic not found: no SNS subscriber on the budget, no budget_alerts_topic_arn output, no topic named $DEFAULT_TOPIC_NAME in $REGION"
+    return 0
+  fi
+  grep -q '^aws_sns_topic\.' "$WORK/state.guardrails" 2>/dev/null && st=yes
+  ac1_topic_arn_eval "$TOPIC_ARN" "$ACCT_MGMT" "$(tf_out guardrails budget_alerts_topic_arn)" "$st"
+  if ! attrs=$(topic_attrs); then
+    echo "TC75 get-topic-attributes failed: the alert topic does not exist or cannot be read"
+    return 0
+  fi
+  ac1_topic_attrs_eval "$attrs" "$ACCT_MGMT"
+  ac1_topic_policy_eval "$(printf '%s' "$attrs" | jqq -r '.Attributes.Policy // empty' || true)" "$TOPIC_ARN" "$ACCT_MGMT"
+  if ! subs=$(topic_subs); then
+    echo "TC79 list-subscriptions-by-topic failed"
+  else
+    ac1_subscriptions_eval "$subs" "$ALERT_EMAIL" "$ACCT_MGMT" "$(mask_email "$ALERT_EMAIL")"
+    printf '%s' "$subs" | jqq -r '.Subscriptions[]? | select(.SubscriptionArn == "PendingConfirmation") | "  TC79 pending subscription (\(.Protocol))"' |
+      while IFS= read -r l; do log "$l"; done
+    if [ -n "$(confirmed_sub_from "$subs" "$ALERT_EMAIL")" ]; then
+      if sa=$(sub_attrs); then
+        ac1_subattrs_eval "$sa" "$ACCT_MGMT"
+        log "  TC79 ConfirmationWasAuthenticated=$(printf '%s' "$sa" | jqq -r '.Attributes.ConfirmationWasAuthenticated // "missing"' || true) (reported, not a check)"
+      else
+        echo "TC79 get-subscription-attributes failed"
+      fi
+    fi
+  fi
+  now=$(now_epoch)
+  start=$(metric_start "$now")
+  pub=$(sns_metric_sum NumberOfMessagesPublished "$start" "$now")
+  del=$(sns_metric_sum NumberOfNotificationsDelivered "$start" "$now")
+  fail=$(sns_metric_sum NumberOfNotificationsFailed "$start" "$now")
+  log "EVIDENCE AC1 TC84 alert topic since $(iso_of "$start"): published ${pub:-?}, delivered ${del:-?}, failed ${fail:-?}"
+  [ -z "${FND4_TEST_PUBLISH_AT:-}" ] || reported=yes
+  if [ $reported = yes ] && [ -z "$(to_epoch "$FND4_TEST_PUBLISH_AT")" ]; then
+    echo "TC84 FND4_TEST_PUBLISH_AT is not a UTC time the script can read"
+  fi
+  ac1_metrics_eval "$pub" "$del" "$fail" "$reported"
+}
+
 check_ac1() {
+  check_ac1_budget
+  check_alert_topic
+}
+
+check_ac1_budget() {
   local b ob name n s th notif
   [ -n "$ACCT_MGMT" ] || { echo "TC01 management account ID unknown (profile $P_MGMT)"; return 0; }
   b=$(mgmt_budgets) || { echo "TC01 describe-budgets failed (management profile)"; return 0; }
@@ -1228,7 +1626,7 @@ check_ac1() {
     th=$(printf '%s' "$notif" | jqq -r '.Threshold')
     s=$(awsp "$P_MGMT" budgets describe-subscribers-for-notification --account-id "$ACCT_MGMT" --budget-name "$name" \
       --notification "$notif" --output json) || { echo "TC03 describe-subscribers-for-notification failed ($th%)"; continue; }
-    ac1_subscribers_eval "$s" "$ALERT_EMAIL" "$th"
+    ac1_subscribers_eval "$s" "$ALERT_EMAIL" "$th" "$TOPIC_ARN"
   done <<EOF
 $(printf '%s' "$n" | jqq -c '.Notifications[]? | del(.NotificationState)')
 EOF
@@ -1278,7 +1676,24 @@ check_ac3() {
   end=$(fmt_epoch $(($(now_epoch) + 86400)) %Y-%m-%d)
   mtd=$(awsp "$P_MGMT" ce get-cost-and-usage --time-period "Start=$start,End=$end" --granularity MONTHLY \
     --metrics UnblendedCost --output json | jqq -r '[.ResultsByTime[]?.Total.UnblendedCost.Amount | tonumber] | if length == 0 then empty else add end') || mtd=""
-  ac3_eval "$mtd" "$(live_limit)" "$POSTURE" "$(tf_plan_default_rc)"
+  # TC85: what Budgets published to the alert topic after the $0.01 apply.
+  local now apply we="" pub="" fail="" j
+  now=$(now_epoch)
+  if [ -n "${FND4_AC3_APPLY_TIME:-}" ]; then
+    apply=$(to_epoch "$FND4_AC3_APPLY_TIME")
+    if [ -n "$apply" ] && [ "$apply" -lt "$now" ]; then
+      we=$((apply + ALERT_WINDOW))
+      [ "$now" -ge "$we" ] || we=$now
+      pub=$(sns_metric_sum NumberOfMessagesPublished "$apply" "$we")
+      fail=$(sns_metric_sum NumberOfNotificationsFailed "$apply" "$we")
+      log "EVIDENCE AC3 TC85 alert topic $(iso_of "$apply") to $(iso_of "$we"): published ${pub:-?}, failed ${fail:-?}"
+    fi
+  elif j=$(sns_metric NumberOfMessagesPublished "$(to_epoch "${start}T00:00:00Z")" "$now" 86400); then
+    printf '%s' "$j" | jqq -r '(.Datapoints // []) | sort_by(.Timestamp)[] | "EVIDENCE AC3 TC85 published to the alert topic on \(.Timestamp[0:10]): \(.Sum)"' |
+      while IFS= read -r l; do log "$l"; done
+  fi
+  ac3_alert_eval "${FND4_AC3_APPLY_TIME:-}" "$now" "$pub" "$fail" "$(to_epoch "${FND4_TEST_PUBLISH_AT:-}")"
+  ac3_eval "$mtd" "$(live_limit)" "$POSTURE" "$(tf_plan_default_rc)" "$(alert_sub_state)"
 }
 
 check_ac4() {
@@ -1297,6 +1712,13 @@ check_ac4() {
   fi
   printf '%s' "$subs" | jqq -r --arg m "$arn" '.AnomalySubscriptions[]? | select(any((.MonitorArnList // [])[]; . == $m) | not)
     | "  other subscription (left alone, list in the PR): \(.SubscriptionName)"' | while IFS= read -r l; do log "$l"; done
+
+  # TC90: the anomaly subscription stays on daily e-mail (Q17), so the alert
+  # topic policy must not let Cost Anomaly Detection publish.
+  if [ -n "$TOPIC_ARN" ] && topic_policy | jqq -e --arg ap "$ANOMALY_PRINCIPAL" "$JQ_LIB"'
+      any((.Statement | arr)[]; ((.Principal | if type == "object" then (.Service // null) else null end) | arr) | any(.[]; . == $ap))' >/dev/null 2>&1; then
+    echo "TC90 the alert topic policy lets $ANOMALY_PRINCIPAL publish; the anomaly subscription stays on daily e-mail"
+  fi
 
   # TC14: imported, not replaced; non-service baseline monitors unchanged.
   local norm_m='{MonitorArn, MonitorName, MonitorType, MonitorDimension, MonitorSpecification}'
@@ -1542,6 +1964,30 @@ check_ac10() {
     done
     [ "${admin_n:-0}" != 0 ] || echo "TC46 Administrator is not assigned in the management account"
   fi
+  check_ac10_topic
+}
+
+# AC10 TC87: member administrators cannot use or change the alert topic. No
+# publish or subscribe is attempted from a member account.
+check_ac10_topic() {
+  local pol label role prof rc=0
+  if [ -z "$TOPIC_ARN" ] || [ -z "$ACCT_MGMT" ]; then
+    echo "TC87 alert topic or management account unknown"
+    return 0
+  fi
+  pol=$(topic_policy)
+  if [ -z "$pol" ]; then
+    echo "TC87 alert topic policy could not be read"
+  else
+    for label in abc_bank offers_platform; do
+      case $label in abc_bank) role=$ROLE_ABC_ADMIN prof=$P_ABC_ADMIN ;; *) role=$ROLE_OP_ADMIN prof=$P_OP_ADMIN ;; esac
+      SIM_RESOURCE_POLICY=$pol SIM_RESOURCE_OWNER="arn:aws:iam::$ACCT_MGMT:root" \
+        expect_sim denied "TC87 $label topic" principal "$prof" "$role" "$TOPIC_ARN" "" \
+        sns:Publish sns:Subscribe sns:SetTopicAttributes sns:AddPermission sns:DeleteTopic sns:Unsubscribe
+    done
+  fi
+  aws_capture "$P_ABC_ADMIN" "$REGION" sns get-topic-attributes --topic-arn "$TOPIC_ARN" --output json || rc=$?
+  ac10_topic_read_eval "$rc" "$(cat "$WORK/cap.err" 2>/dev/null || true)"
 }
 
 # Baseline Offers Platform trails as JSON lines:
@@ -1835,8 +2281,21 @@ tc61_cached() {
     else
       tc61_eval "$(tf_root guardrails show -json -no-color 2>>"$ERRLOG" || true)" "$ACCT_MGMT" "$CLONE/guardrails" >"$f"
     fi
+    tc88_members >>"$f"
   fi
   cat "$f"
+}
+
+# TC88: no FND-4 topic in ABC Bank or Offers Platform (us-east-1, read-only).
+tc88_members() {
+  local label p tagged topics name=${TOPIC_NAME:-$DEFAULT_TOPIC_NAME}
+  for label in abc_bank offers_platform; do
+    case $label in abc_bank) p=$P_ABC_ADMIN ;; *) p=$P_OP_ADMIN ;; esac
+    tagged=$(awsp "$p" resourcegroupstaggingapi get-resources --resource-type-filters sns:topic \
+      --tag-filters Key=data-product,Values=aws-foundations --output json) || tagged=""
+    topics=$(awsp "$p" sns list-topics --output json) || topics=""
+    tc88_member_eval "$label" "$tagged" "$topics" "$name"
+  done
 }
 
 check_ac12() {
@@ -1873,6 +2332,14 @@ check_ac12() {
     j=$(awsp "$P_MGMT" ce list-tags-for-resource --resource-arn "$mon_arn" --output json | jqq -c '.ResourceTags // []') || j=""
     tags_eval TC62 monitor "$j"
   fi
+  # TC76: the alert topic.
+  grep -q '^aws_sns_topic\.' "$st" 2>/dev/null || echo "TC76 no aws_sns_topic in guardrails Terraform state"
+  if [ -z "$TOPIC_ARN" ]; then
+    echo "TC76 alert topic: not found"
+  else
+    j=$(awsp "$P_MGMT" sns list-tags-for-resource --resource-arn "$TOPIC_ARN" --output json | jqq -c '.Tags // []') || j=""
+    tags_eval TC76 "alert topic" "$j"
+  fi
 }
 
 check_ac13() {
@@ -1888,7 +2355,15 @@ check_ac13() {
     log "EVIDENCE AC13 trail bucket: $(awsp "$P_MGMT" s3 ls "s3://$TRAIL_BUCKET" --recursive --summarize | tail -n 2 | tr '\n' ' ' || echo 'size unavailable')"
     log "EVIDENCE AC13 legacy prefix: $(awsp "$P_MGMT" s3 ls "s3://$TRAIL_BUCKET/$LEGACY_PREFIX" --recursive --summarize | tail -n 2 | tr '\n' ' ' || echo 'size unavailable')"
   fi
-  echo "@MANUAL check the PR states the expected monthly cost under \$2.00 (exactly \$2.00 is not accepted), covering about 120 days of versioned S3 storage, PUT requests, the budget, anomaly detection, any kept Offers Platform trail and the legacy copies (TC64, TC65)"
+  # TC86: SNS evidence for the cost line.
+  if [ -n "$TOPIC_ARN" ]; then
+    local now ms
+    now=$(now_epoch)
+    ms=$(to_epoch "$(fmt_epoch "$now" %Y-%m-01)T00:00:00Z")
+    log "EVIDENCE AC13 TC86 alert topic notifications delivered this month: $(sns_metric_sum NumberOfNotificationsDelivered "$ms" "$now" | grep . || echo unavailable) (1,000 e-mail notifications a month are free)"
+    log "EVIDENCE AC13 TC86 alert topic KmsMasterKeyId: $(topic_attrs 2>/dev/null | jqq -r 'if (.Attributes.KmsMasterKeyId // "") == "" then "none (no KMS cost)" else "set (a customer-managed key costs about $1 a month)" end' || echo unavailable)"
+  fi
+  echo "@MANUAL check the PR states the expected monthly cost under \$2.00 (exactly \$2.00 is not accepted), covering about 120 days of versioned S3 storage, PUT requests, the budget, anomaly detection, any kept Offers Platform trail, the legacy copies, and an SNS line for the alert topic and its e-mail deliveries (\$0.00 within the free tier; a PR figure without it is not accepted) (TC64, TC65, TC86)"
 }
 
 check_ac14() {
@@ -2016,6 +2491,27 @@ check_reg71() {
       [ "$k" = 0 ] || echo "$label: an IAM user has access keys"
     done
   done
+  reg71_sns_keys
+}
+
+# TC89 (Revision 5 gate: management and ABC Bank only, as above): no IAM-user
+# principal on the alert topic or its subscription; no access key IDs in
+# tracked files.
+reg71_sns_keys() {
+  local v sa
+  v=$(topic_policy)
+  if [ -n "$v" ] && printf '%s' "$v" | grep -q ':user/'; then echo "TC89 the alert topic policy names an IAM user principal"; fi
+  if sa=$(sub_attrs 2>/dev/null); then
+    printf '%s' "$sa" | jqq -r '.Attributes.SubscriptionPrincipal // ""' | grep -q ':user/' &&
+      echo "TC89 the alert subscription was made by an IAM user principal"
+  fi
+  if [ -z "$CLONE" ]; then
+    echo "TC89 fresh clone failed, tracked files not scanned for access key IDs"
+  else
+    v=$(git -C "$CLONE" grep -lE '(AKIA|ASIA)[0-9A-Z]{16}' 2>/dev/null || true)
+    [ -z "$v" ] || echo "TC89 access key ID pattern in tracked file(s): $(printf '%s' "$v" | tr '\n' ' ')"
+  fi
+  return 0
 }
 
 check_reg72() {
@@ -2044,6 +2540,15 @@ check_reg72() {
   [ -n "$v" ] || echo "no region set in guardrails"
   printf '%s\n' "$v" | grep -vqE '"us-east-1"' && [ -n "$v" ] && echo "a region other than us-east-1 in guardrails"
   tf_desc_eval "$g"/*.tf | sed "s#$CLONE/##; s#^REG-TC72 ##"
+  tc92_tfout_eval "$WORK/tfout.guardrails.json"
+  return 0
+}
+
+# REG-TC72 TC92: no guardrails Terraform output exposes an e-mail address. ARGS: OUTPUT_JSON_FILE
+tc92_tfout_eval() {
+  local v
+  v=$(jqq -r '[.. | strings | select(test("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}"))] | length' "$1" 2>/dev/null || true)
+  [ "${v:-0}" = 0 ] || echo "TC92 a guardrails Terraform output holds an e-mail address"
   return 0
 }
 
@@ -2105,7 +2610,7 @@ main() {
   discover || true
   events_phase || true
 
-  run_check AC1 check_ac1 "one monthly \$100 unblended cost budget; ACTUAL alerts at 50/80/100% to the engineer's address"
+  run_check AC1 check_ac1 "one monthly \$100 unblended cost budget; ACTUAL alerts at 50/80/100% to the engineer's address directly and through the alert topic (Budgets-only policy, confirmed e-mail subscription, no failed deliveries)"
   run_check AC2 check_ac2 "posture=working plans only the limit 100 -> 300 in place; default and lean plan no changes; invalid values rejected"
   run_check AC3 check_ac3 ""
   run_check AC4 check_ac4 "one service monitor (imported or new, in state); one daily e-mail subscription at >= \$10; others unchanged"
@@ -2114,15 +2619,15 @@ main() {
   run_check AC7 check_ac7 "ABC Bank CreateBucket and DeleteBucket by the administrator role in the trail bucket within 30:00; test bucket gone"
   run_check AC8 check_ac8 "validate-logs for the hour that ended at least an hour ago: all digest and log files valid in all three accounts"
   run_check AC9 check_ac9 "trail bucket: versioned, private, SSE-S3, 90-day and 30-day lifecycle, delete markers cleaned, us-east-1, management-owned"
-  run_check AC10 check_ac10 "members see the management-owned trail, hold no organization budget, and cannot change the trail or bucket"
+  run_check AC10 check_ac10 "members see the management-owned trail, hold no organization budget, and cannot change the trail or bucket or use the alert topic"
   run_check AC11 check_ac11 "Offers Platform findings in README; no management-only trail left; legacy copy complete and tagged (or not applicable)"
-  run_check AC12 check_ac12 "trail, bucket, budget and monitor carry the four cost tags"
+  run_check AC12 check_ac12 "trail, bucket, budget, monitor and alert topic carry the four cost tags"
   run_check AC13 check_ac13 ""
   run_check AC14 check_ac14 "guardrails plan shows no changes; fmt, validate, make test and make lint pass"
   run_check REG-TC68 check_reg68 "bootstrap and organization plans show no changes; guardrails has its own state key"
   run_check REG-TC69 check_reg69 "CloudTrail trusted access kept; ABC Bank engineering still sees its costs"
   run_check REG-TC70 check_reg70 "no new SCP; permission sets and Administrator assignments unchanged"
-  run_check REG-TC71 check_reg71 "no IAM users or access keys in management and ABC Bank"
+  run_check REG-TC71 check_reg71 "no IAM users or access keys in management and ABC Bank; no IAM-user principal on the alert topic; no access key IDs tracked"
   run_check REG-TC72 check_reg72 "repo hygiene: no tfvars, state or IDs tracked; provider pinned; us-east-1; variables and outputs documented"
 
   log "MANUAL TC73: run tests/FND-3.sh after FND-4 is applied; no line that was PASS in the FND-3 PR evidence may now be FAIL"

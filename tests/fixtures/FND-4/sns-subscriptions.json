@@ -1,0 +1,1 @@
+{"Subscriptions":[{"SubscriptionArn":"arn:aws:sns:us-east-1:__MGMT__:aws-foundations-budget-alerts:0f0e0d0c-0b0a-4909-8807-060504030201","Owner":"__MGMT__","Protocol":"email","Endpoint":"__EMAIL__","TopicArn":"arn:aws:sns:us-east-1:__MGMT__:aws-foundations-budget-alerts"}]}
