@@ -606,7 +606,7 @@ recorded in the PR.
 
 1. **Confirm the subscription.** After the apply that creates the topic, AWS
    sends "AWS Notification - Subscription Confirmation" from
-   `no-reply@sns.amazonaws.com` to the inbox (check spam too). Do not click
+   the SNS no-reply sender (domain `sns.amazonaws.com`) to the inbox (check spam too). Do not click
    the link: copy the `Token=` value from it and confirm by CLI, so that the
    unsubscribe link in later emails only works for a signed-in AWS principal.
    Do this within 3 days; SNS deletes an unconfirmed subscription after 3 days
@@ -650,7 +650,7 @@ recorded in the PR.
    ```
 
 5. **Wait.** Within 24 hours three budget alert emails arrive through SNS
-   (sender "AWS Notifications" `<no-reply@sns.amazonaws.com>`, with an
+   (sender "AWS Notifications", the SNS no-reply address, with an
    unsubscribe footer), and three more directly from AWS Budgets. Screenshot
    at least one SNS email (address hidden) and record the
    `NumberOfNotificationsDelivered` count. Rerun the test with
