@@ -468,7 +468,8 @@ assignment.
 
 | Resource | Settings |
 |----------|----------|
-| Budget `aws-foundations-monthly-cost` | Monthly, unblended cost, whole organization (no filters). Email at 50, 80 and 100 % of **actual** spend. Limit $100 (`posture = "lean"`) or $300 (`posture = "working"`) |
+| Budget `aws-foundations-monthly-cost` | Monthly, unblended cost, whole organization (no filters). Alerts at 50, 80 and 100 % of **actual** spend, by direct email and through the budget alert topic. Limit $100 (`posture = "lean"`) or $300 (`posture = "working"`) |
+| SNS topic `aws-foundations-budget-alerts` | Standard topic, no encryption. Topic policy: Budgets may only publish (this account's budgets), and only the management account's principals may manage or subscribe. One email subscription to `alert_email`, confirmed by the owner |
 | Anomaly monitor and subscription | One per-service (`DIMENSIONAL`/`SERVICE`) monitor; one daily email summary for anomalies with a total impact of $10 or more |
 | Cost-allocation tags | `data-product`, `environment`, `owner`, `cost-center` set to `Active` |
 | Organization trail `aws-foundations-organization-trail` | All three accounts, all regions, read and write management events, log file validation on; no CloudWatch Logs, SNS, KMS or Insights |
@@ -485,7 +486,9 @@ Q2), and no service control policy is added. Sign-in and recovery are
 unchanged ([Recovery](#recovery)).
 
 Cost, per month: management events on one trail $0; budgets without actions
-$0; anomaly detection and cost-allocation tags $0; S3 PUTs for digest and log
+$0; the budget alert SNS topic $0 (standard topics are free, and the first
+1,000 email deliveries and 1 million publishes a month are free; expect under
+10 emails a month); anomaly detection and cost-allocation tags $0; S3 PUTs for digest and log
 files about $0.43; storage (about 120 days of versioned logs, under 1 GB)
 about $0.02. **Expected total: about $0.50 per month**, under the $2 limit.
 Check the bucket's tagged S3 cost in Cost Explorer after a few days.
@@ -596,21 +599,76 @@ values `lean` and `working` are accepted.
 
 ### Test budget alert (AC3, owner)
 
-Run it when month-to-date spend is above $0.00 (otherwise the alert cannot
-fire; wait until it is):
+The budget alerts go to the engineer's inbox two ways: directly from AWS
+Budgets, and through the SNS topic `aws-foundations-budget-alerts`. Only the
+alert that arrives through SNS decides AC3; whether a direct email arrived is
+recorded in the PR.
 
-```bash
-export AWS_PROFILE=fnd-management-admin
-aws ce get-cost-and-usage --granularity MONTHLY --metrics UnblendedCost \
-  --time-period "Start=$(date -u +%Y-%m-01),End=$(date -u -v+1d +%Y-%m-%d)"
-terraform -chdir=guardrails apply -var budget_limit_override_usd=0.01
-# wait for the budget alert email (up to 24 hours), then:
-terraform -chdir=guardrails apply        # override back to null: limit is $100 again
-terraform -chdir=guardrails plan         # No changes.
-```
+1. **Confirm the subscription.** After the apply that creates the topic, AWS
+   sends "AWS Notification - Subscription Confirmation" from
+   `no-reply@sns.amazonaws.com` to the inbox (check spam too). Do not click
+   the link: copy the `Token=` value from it and confirm by CLI, so that the
+   unsubscribe link in later emails only works for a signed-in AWS principal.
+   Do this within 3 days; SNS deletes an unconfirmed subscription after 3 days
+   (if it has, apply `guardrails/` again and confirm the new email).
 
-Put a screenshot of the email (address hidden) in the PR. Never leave the
-override set: `tests/FND-4.sh` fails AC3 while the live limit is $0.01.
+   ```bash
+   export AWS_PROFILE=fnd-management-admin
+   aws sns confirm-subscription \
+     --topic-arn "$(terraform -chdir=guardrails output -raw budget_alerts_topic_arn)" \
+     --token <token> --authenticate-on-unsubscribe true
+   ```
+
+2. **Check it.** `bash tests/FND-4.sh` no longer reports the subscription as
+   pending on AC1, and AC3 starts with "SNS subscription confirmed". By hand:
+   `aws sns list-subscriptions-by-topic --topic-arn <topic>` shows a real
+   subscription ARN, not `PendingConfirmation`.
+
+3. **Send a test.**
+
+   ```bash
+   aws sns publish \
+     --topic-arn "$(terraform -chdir=guardrails output -raw budget_alerts_topic_arn)" \
+     --subject "FND-4 alert path test" \
+     --message "Test publish for FND-4 AC3 at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+   ```
+
+   Take a screenshot of the email (address hidden). For a delivery record,
+   read the topic's CloudWatch metrics `NumberOfNotificationsDelivered` and
+   `NumberOfNotificationsFailed` (namespace `AWS/SNS`, dimension `TopicName`)
+   for that time. Put both in the PR, and rerun the test with
+   `FND4_TEST_PUBLISH_AT=<UTC time>`.
+
+4. **The $0.01 test, after the December 1 reset.** The November alarm states
+   do not fire again in the same month. Once month-to-date spend for December
+   is above $0.00, apply the override:
+
+   ```bash
+   aws ce get-cost-and-usage --granularity MONTHLY --metrics UnblendedCost \
+     --time-period "Start=$(date -u +%Y-%m-01),End=$(date -u -v+1d +%Y-%m-%d)"
+   terraform -chdir=guardrails apply -var budget_limit_override_usd=0.01
+   ```
+
+5. **Wait.** Within 24 hours three budget alert emails arrive through SNS
+   (sender "AWS Notifications" `<no-reply@sns.amazonaws.com>`, with an
+   unsubscribe footer), and three more directly from AWS Budgets. Screenshot
+   at least one SNS email (address hidden) and record the
+   `NumberOfNotificationsDelivered` count. Rerun the test with
+   `FND4_AC3_APPLY_TIME=<apply time>`. Note in the PR whether the direct
+   emails arrived.
+
+6. **Revert.**
+
+   ```bash
+   terraform -chdir=guardrails apply        # override back to null: limit is $100 again
+   terraform -chdir=guardrails plan         # No changes.
+   ```
+
+If step 3 works but step 5 brings nothing through SNS, the fault is between
+Budgets and the topic (the topic policy, or Budgets not evaluating): check
+`NumberOfMessagesPublished` on the topic; 0 means Budgets never published.
+Never leave the override set: `tests/FND-4.sh` fails AC3 while the live limit
+is $0.01.
 
 ## Recovery
 

@@ -45,6 +45,12 @@ variable "budget_name" {
   default     = "aws-foundations-monthly-cost"
 }
 
+variable "budget_alerts_topic_name" {
+  description = "Name of the SNS topic the budget alerts publish to. Changing it replaces the topic and its email subscription, which then has to be confirmed again."
+  type        = string
+  default     = "aws-foundations-budget-alerts"
+}
+
 variable "anomaly_monitor_name" {
   description = "Name of the per-service Cost Anomaly Detection monitor. When an existing monitor is imported, this is its current name so the import shows no rename."
   type        = string

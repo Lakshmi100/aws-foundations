@@ -8,6 +8,11 @@ output "budget_limit_usd" {
   value       = local.budget_limit
 }
 
+output "budget_alerts_topic_arn" {
+  description = "ARN of the SNS topic the budget alerts publish to."
+  value       = aws_sns_topic.budget_alerts.arn
+}
+
 output "anomaly_monitor_arn" {
   description = "ARN of the per-service Cost Anomaly Detection monitor."
   value       = aws_ce_anomaly_monitor.services.arn
