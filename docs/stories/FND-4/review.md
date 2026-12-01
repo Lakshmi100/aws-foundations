@@ -1,6 +1,115 @@
 # Review: FND-4 Cost and audit guardrails for the organization
 
-**Verdict:** APPROVE
+**Verdict (round 2, SNS budget-alert change):** APPROVE
+
+**Verdict (round 1, original delivery):** APPROVE
+
+## Round 2 (2026-12-01): SNS topic for budget alerts
+
+Reviewed `03b3f3a..HEAD` on `FND-4-cost-audit-guardrails`: abcb9d7
+(design Revision 4 and gate decisions), cc21631 (tests, test plan
+Revision 5 gate), 1cfb370 and 0b3a0ce (implementation, README). Checked
+against design.md Revision 4 (3.2, 3.3, 3.4, 3.10, 3.11), test-plan.md
+Revision 5 and its gate note, design-feedback.md round 2 and the round 2
+gate decisions, `AGENTS.md` and `.claude/factory/RULES.md`.
+
+Commands run by the reviewer (read-only, `AWS_PROFILE=fnd-management-admin`):
+
+| Command | Result |
+|---------|--------|
+| `make test` | bootstrap, organization, guardrails: "The configuration is valid." |
+| `make lint` | `terraform fmt -check -recursive` exit 0 |
+| `bash tests/FND-4.selftest.sh` | 450 PASS, 0 FAIL, exit 0 |
+| `terraform -chdir=guardrails plan -detailed-exitcode -lock=false` | "No changes." with the subscription already confirmed (TC91) |
+| `terraform -chdir=guardrails state list` | adds `aws_sns_topic.budget_alerts`, `aws_sns_topic_policy.budget_alerts`, `aws_sns_topic_subscription.budget_alerts_email` |
+| `aws sns get-topic-attributes` | standard topic, no `KmsMasterKeyId`, policy with exactly `AllowBudgetsPublish` and `AllowOwnerAccount`; `SubscriptionsConfirmed 1`, `SubscriptionsPending 0` |
+| `aws sns list-tags-for-resource` | the four cost tags with the AGENTS.md values |
+| `aws budgets describe-subscribers-for-notification` (50/80/100) | each `EMAIL` + `SNS`; live limit `100.0` |
+| `aws sns get-subscription-attributes` | `PendingConfirmation false`, `ConfirmationWasAuthenticated false` (see suggestions) |
+
+`tests/FND-4.sh` was not re-run by the reviewer; the implementer's live run
+gave 16 PASS, 3 MANUAL (AC1 pending confirmation, AC3, AC13), 0 FAIL. The
+subscription has since been confirmed, so a re-run should turn AC1 to PASS.
+
+### Design conformance
+
+- **3.10 topic:** `aws_sns_topic.budget_alerts`, `name = var.budget_alerts_topic_name`, standard, no `kms_master_key_id`, no `policy` argument, no delivery-status arguments, tags from `default_tags` (live tags confirmed).
+- **3.10 topic policy:** `aws_sns_topic_policy` with `data.aws_iam_policy_document`; exactly the two statements in the table. `AllowBudgetsPublish`: Service `budgets.amazonaws.com`, `SNS:Publish` only, resource the topic ARN, `StringEquals aws:SourceAccount` and `ArnLike aws:SourceArn arn:<partition>:budgets::<mgmt-id>:*`. `AllowOwnerAccount`: AWS `arn:<partition>:iam::<mgmt-id>:root`, the eight actions listed, topic ARN, no condition. No `*` principal, no other account, no `SNS:Receive`. Account ID and partition come from `local.management_account_id` / `local.partition`. Live policy matches.
+- **3.10 subscription:** `protocol = "email"`, `endpoint = var.alert_email` (sensitive), no `endpoint_auto_confirms`, `confirmation_timeout_in_minutes`, `filter_policy`, `raw_message_delivery` or `redrive_policy`.
+- **3.4 budget:** each of the three notifications keeps `subscriber_email_addresses` (D6, gate Q16) and adds `subscriber_sns_topic_arns = [aws_sns_topic.budget_alerts.arn]`; `depends_on = [aws_sns_topic_policy.budget_alerts]`. Applied in place (run-log: 3 add, 1 change).
+- **3.2 / 3.3:** `budget_alerts_topic_name` (string, default `aws-foundations-budget-alerts`, described); output `budget_alerts_topic_arn` (described). No output exposes the email or the subscription. `example.tfvars` lists the new default commented out.
+- **Encryption rationale (D5):** correct. Budgets cannot publish to a topic encrypted with `aws/sns`, because that key policy cannot grant `budgets.amazonaws.com`. A customer-managed key would add about $1 a month and a KMS key, and the owner declined it (gate Q19). Stated in the design, in the `budget_alerts.tf` header comment and in the README table.
+- **3.11 constraints:** access unchanged (no Identity Center, permission set or SCP change, so B5 does not apply); least privilege as stated; no IAM users or keys; cost $0 a month, stated in the README cost paragraph (B6 met); tagging; audit (management events on the trail, `Publish` is a data event and not logged); no member-account resources.
+- **Anomaly subscription** stays on DAILY direct email (gate Q17); `anomaly.tf` is untouched and the policy has no `costalerts.amazonaws.com` statement.
+
+**README AC3 procedure (3.4 steps 1-6):** correct and in the approved order.
+`aws sns confirm-subscription --topic-arn ... --token <token> --authenticate-on-unsubscribe true`
+is the right CLI form; the topic ARN comes from `terraform -chdir=guardrails output -raw budget_alerts_topic_arn`. This is better than the design's bare `terraform output`, which only works from inside `guardrails/`.
+The test publish command, the CloudWatch metric names (`AWS/SNS`, `TopicName`), the `FND4_TEST_PUBLISH_AT` / `FND4_AC3_APPLY_TIME` hand-offs, the December 1 reset reasoning, the revert and plan steps, and the "publish works but the alert does not" triage via `NumberOfMessagesPublished` all match the design and the script. 0b3a0ce rightly drops the literal SNS sender address so that TC53 passes. Step 2's expected text ("SNS subscription confirmed") matches `ac3_eval` in `tests/FND-4.sh`.
+
+**Plan stability after confirmation:** confirmed live. With the subscription confirmed, `plan` shows no changes; `pending_confirmation` and `confirmation_was_authenticated` are computed. The design's 3-day expiry and unsubscribe drift cases are documented in design section 5 and in the README.
+
+Nothing extra was found beyond the design.
+
+### Traceability (round 2)
+
+| Test-plan case | Test function | Passing |
+|----------------|---------------|---------|
+| TC75 | `check_ac1` topic attributes (standard, region, account, state, no KMS) | Live PASS part of AC1 (implementer); reviewer confirmed attributes |
+| TC76 | `check_ac12` / `tags_eval` on the topic | Live PASS (AC12); reviewer confirmed tags |
+| TC77, TC78 | `ac1_topic_policy_eval` | Selftest PASS (all TC78 stubs); live policy has the two statements |
+| TC79, TC80 | `check_ac1` subscription listing / attributes; pending gives MANUAL | Live MANUAL (pending) at implementer run; now confirmed |
+| TC81, TC82 | `ac1_subscribers_eval` (SNS + EMAIL required) | Selftest PASS; reviewer confirmed EMAIL+SNS on 50/80/100 |
+| TC83, TC84 | AC1 `sns_metric_sum`, `FND4_TEST_PUBLISH_AT`; failed > 0 is FAIL | Selftest PASS; live awaiting owner test publish |
+| TC85 | `ac3_alert_eval`, `ac3_eval` | MANUAL (owner, after December 1) |
+| TC86 | `check_ac13` SNS evidence lines | MANUAL (PR cost line) |
+| TC87 | `check_ac10` simulate + real member `get-topic-attributes` | Live PASS (AC10) |
+| TC88 | `check_ac11` / `tc61_eval` SNS in member accounts and state | Live PASS (AC11, AC14) |
+| TC89 | `check_reg71` IAM-user principals, key IDs | Live PASS (REG-TC71) |
+| TC90 | `ac1_topic_policy_eval` / AC4 `costalerts` check | Live PASS (AC4) |
+| TC91 | AC2 working-plan SNS no-op check; AC14 plan | Live PASS (AC2, AC14); reviewer plan after confirmation: no changes |
+| TC92 | selftest output scans, `check_reg72` | Selftest PASS; live PASS (REG-TC72) |
+
+Acceptance criteria touched: AC1 (PASS once re-run with the confirmed
+subscription), AC3 (MANUAL, owner after December 1), AC4, AC10, AC11, AC12,
+AC14 (PASS), AC13 (MANUAL, the SNS $0 line is in the README).
+
+### Test integrity (round 2)
+
+- The tests came only from the tester commit cc21631 (`tests/`, `tests/fixtures/FND-4/`, test-plan.md). The implementer commits 1cfb370 and 0b3a0ce touch only `guardrails/` and `README.md`. No test was changed, deleted or skipped by the implementer.
+- Fixtures use `__MGMT__`, `__EMAIL__` and a synthetic subscription ID; the AKIA string in the selftest is built at run time from `Z` characters.
+- **Tester note (the owner statement is not required by TC77):** this does not affect the verdict. TC77/TC78 accept a policy with only the Budgets statement, while design 3.10 says "exactly two". Losing the owner statement would not widen access, and it would not lock the owner out either: same-account principals are authorised by their IAM policies (the Administrator role) when the resource policy is silent. So the gap only means the script would not notice drift from the design. The reviewer checked the live policy has both statements. Listed under suggestions.
+
+### Rules (round 2)
+
+| Rule | Result |
+|------|--------|
+| Branch | `FND-4-cost-audit-guardrails`: OK |
+| Trailers | abcb9d7, cc21631, 1cfb370, 0b3a0ce each have `Story: FND-4` and `Agent:` (orchestrator, tester, implementer, implementer) plus `Co-Authored-By` in one trailer block: OK |
+| Scope | `guardrails/`, `README.md`, `tests/FND-4*`, `tests/fixtures/FND-4/`, `docs/stories/FND-4/`: OK |
+| Dependencies | None new (same `hashicorp/aws ~> 6.0`, lock file unchanged): OK |
+| No secrets / IDs / emails | Diff scan: no 12-digit account IDs, no personal email, no key IDs. The only address is the public SNS sender in design.md (docs, not personal). `git ls-files` shows only the two `example.tfvars` |
+| Coding standards | fmt clean, `us-east-1`, variable and output documented, no hard-coded IDs, four cost tags |
+| Boundaries | Nothing in member accounts; no IAM users or keys; no NAT; no root use; no Identity Center change |
+| Cost (B6) | $0 a month stated (README, design 3.11) |
+
+### Must fix (round 2)
+
+None.
+
+Conditions for the PR (evidence, not code changes):
+- Re-run `tests/FND-4.sh` now that the subscription is confirmed. AC1 should be PASS. Attach the output.
+- AC3 owner evidence per README steps 3-6: a test-publish screenshot (address hidden) with the `MessageId` and metrics; after December 1, the $0.01 alert arriving through SNS, a screenshot, the apply time and a run with `FND4_AC3_APPLY_TIME`; whether the direct email arrived; then revert, and the plan shows no changes.
+- The AC13 figure in the PR includes the SNS $0 line.
+
+### Suggestions (round 2)
+
+- **Unauthenticated confirmation.** The live subscription shows `ConfirmationWasAuthenticated false`, so it was confirmed through the link, not by the CLI the owner chose at the gate (design #12). Anyone holding one of the alert emails can therefore unsubscribe the inbox, which silences the SNS path and makes the next plan want to recreate the subscription (AC14 drift). The gate made this report-only, so it is not blocking. Still, record it in the PR, or re-confirm with `--authenticate-on-unsubscribe true` while the token is valid. If the owner did not click the link, a mail scanner prefetching it would explain this; the README could warn about that.
+- **Tighten TC77** to require the owner statement, or exactly the two design statements, so that a later loss of `AllowOwnerAccount` is caught.
+- `ac1_topic_policy_eval` hard-codes the `arn:aws:` partition, while the Terraform uses `local.partition`. This is harmless in this commercial-region repo but inconsistent.
+- The `date -u -v+1d` in README step 4 is still BSD-only (round 1 suggestion).
+
+## Round 1: original delivery
 
 Reviewed `main...HEAD` on `FND-4-cost-audit-guardrails` (commits 83c2434,
 95b43d4, 3ca3ab9, f14ceb9, 4a5fd97) against story.md, story-review.md,
