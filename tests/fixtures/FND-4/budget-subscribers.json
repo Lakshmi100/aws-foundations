@@ -1,0 +1,1 @@
+{"Subscribers":[{"SubscriptionType":"SNS","Address":"arn:aws:sns:us-east-1:__MGMT__:aws-foundations-budget-alerts"},{"SubscriptionType":"EMAIL","Address":"__EMAIL__"}]}

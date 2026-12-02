@@ -1,0 +1,11 @@
+{
+  "Attributes": {
+    "TopicArn": "arn:aws:sns:us-east-1:__MGMT__:aws-foundations-budget-alerts",
+    "Owner": "__MGMT__",
+    "DisplayName": "",
+    "SubscriptionsConfirmed": "1",
+    "SubscriptionsPending": "0",
+    "SubscriptionsDeleted": "0",
+    "EffectiveDeliveryPolicy": "{\"http\":{\"defaultHealthyRetryPolicy\":{\"minDelayTarget\":20,\"maxDelayTarget\":20,\"numRetries\":3}}}"
+  }
+}

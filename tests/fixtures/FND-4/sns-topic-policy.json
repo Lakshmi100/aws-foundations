@@ -1,0 +1,32 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AllowBudgetsPublish",
+      "Effect": "Allow",
+      "Principal": {"Service": "budgets.amazonaws.com"},
+      "Action": "SNS:Publish",
+      "Resource": "arn:aws:sns:us-east-1:__MGMT__:aws-foundations-budget-alerts",
+      "Condition": {
+        "StringEquals": {"aws:SourceAccount": "__MGMT__"},
+        "ArnLike": {"aws:SourceArn": "arn:aws:budgets::__MGMT__:*"}
+      }
+    },
+    {
+      "Sid": "AllowOwnerAccount",
+      "Effect": "Allow",
+      "Principal": {"AWS": "arn:aws:iam::__MGMT__:root"},
+      "Action": [
+        "SNS:GetTopicAttributes",
+        "SNS:SetTopicAttributes",
+        "SNS:AddPermission",
+        "SNS:RemovePermission",
+        "SNS:DeleteTopic",
+        "SNS:Subscribe",
+        "SNS:ListSubscriptionsByTopic",
+        "SNS:Publish"
+      ],
+      "Resource": "arn:aws:sns:us-east-1:__MGMT__:aws-foundations-budget-alerts"
+    }
+  ]
+}
